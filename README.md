@@ -13,13 +13,16 @@ it can, in the half-turn metric.
 (no dependencies, no network, no clock, no randomness). It derives its
 move tables at run time from the geometry of the cube (facelet positions
 and normals), builds its pruning tables by breadth-first search, then
-searches phase 1 for states in the G1 subgroup and finishes each with a
-phase-2 search, keeping the shortest total within a fixed node budget.
-The search is bounded by node counts, so two runs write byte-identical
-answers.
+searches phase 1 by iterative deepening to the G1 subgroup and finishes
+each G1 state at once with a phase-2 search, keeping the shortest total
+until a fixed node budget is spent. Every cube is solved in six
+whole-cube orientations (one per face held up) and the shortest answer
+wins, because the two-phase search finds different lengths from
+different orientations of the same cube. The search is bounded by node
+counts, so two runs write byte-identical answers.
 
-Practice set (kit scorer): **622,300** — house baseline two-phase 1.0.0
-scores 585,405 on the same set. Whole run ≈ 4 s locally, inside the
+Practice set (kit scorer): **692,600** — house baseline two-phase 1.0.0
+scores 585,405 on the same set. Whole run ≈ 28 s locally, inside the
 60 s wall for the set of 10.
 
 Run locally on the practice set:

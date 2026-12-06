@@ -13,7 +13,10 @@
 // (slice, flip) tables; phase 2 finishes it with only quarter turns of U/D
 // and half turns of R/L/F/B, pruned by (slice-permutation, corners) and
 // (slice-permutation, edges) tables. Several phase-1 solutions are tried
-// per cube and the shortest total is kept.
+// per cube and the shortest total is kept. Every cube is solved in six
+// whole-cube orientations (one per face held up) and the shortest answer
+// wins, because the two-phase search finds different lengths from
+// different orientations of the same cube.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -487,75 +490,66 @@ export function buildTables() {
   return { twistMove, flipMove, sliceMove, cornerMove10, edgeMove10, slicePermMove10, pTS, pFS, pCS, pES };
 }
 
-// Debug helper (used by tests, not by the driver): coordinates of a state.
-export function debugCoords(st) {
-  return {
-    twist: twistEncode(st.co),
-    flip: flipEncode(st.eo),
-    slice: sliceEncode(st.ep),
-    corner: cornerEncode(st.cp),
-    edge: edgeEncode(st.ep),
-    slicePerm: slicePermEncode(st.ep),
-  };
+// Whole-cube rotations, derived from the geometry: a rotation is a signed
+// permutation of the axes with determinant +1. Six orientations are used:
+// the identity, plus one rotation holding each other face up.
+// ---------------------------------------------------------------------------
+function rotationFn(perm, signs) {
+  return (p) => [signs[0] * p[perm[0]], signs[1] * p[perm[1]], signs[2] * p[perm[2]]];
 }
-
-// Debug helper: solve with diagnostics (levels tried, G1 states, nodes).
-export function probeSolve(st, budget) {
-  buildTables();
-  if (stateSolved(st)) return { levels: [], nodes: 0, best: 0, moves: [] };
-  const twist0 = twistEncode(st.co);
-  const flip0 = flipEncode(st.eo);
-  const slice0 = sliceEncode(st.ep);
-  const lb1 = Math.max(pTS[slice0 * 2187 + twist0], pFS[slice0 * 2048 + flip0]);
-  NODE_COUNT = 0;
-  NODE_LIMIT = budget ?? NODE_BUDGET;
-  ABORTED = false;
-  PHASE2_LIMIT = Infinity;
-  let best = null;
-  const levels = [];
-  if (twist0 === 0 && flip0 === 0 && slice0 === 0) {
-    const m2 = phase2Solve(cornerEncode(st.cp), edgeEncode(st.ep), slicePermEncode(st.ep), 22, P2_NODE_CAP);
-    if (m2 !== null) best = m2;
+function permParity(perm) {
+  let inv = 0;
+  for (let i = 0; i < 3; i++) for (let j = i + 1; j < 3; j++) if (perm[i] > perm[j]) inv++;
+  return inv % 2 === 0 ? 1 : -1;
+}
+function makeRotation(perm, signs) {
+  const R = rotationFn(perm, signs);
+  const faceletPerm = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    faceletPerm[i] = faceletAt(R(FACELET_POS[i]), R(FACELET_NOR[i]));
   }
-  for (let d1 = lb1; d1 <= lb1 + 4 && !ABORTED; d1++) {
-    const nBefore = NODE_COUNT;
-    const g1s = [];
-    const path1 = new Int8Array(24);
-    dfs1(twist0, flip0, slice0, 0, d1, -1, path1, g1s, 100);
-    const nAfterCollect = NODE_COUNT;
-    const seen = new Set();
-    const ranked = [];
-    for (const g of g1s) {
-      let cur = st;
-      for (let i = 0; i < g.depth; i++) cur = applyMoveState(cur, g.path[i]);
-      const corner = cornerEncode(cur.cp);
-      const edge = edgeEncode(cur.ep);
-      const sp = slicePermEncode(cur.ep);
-      const key = (corner * 40320 + edge) * 24 + sp;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const lb2 = Math.max(pCS[sp * 40320 + corner], pES[sp * 40320 + edge]);
-      if (lb2 > 22 - g.depth) continue;
-      ranked.push({ g, corner, edge, sp, lb2, totalLB: g.depth + lb2 });
-    }
-    ranked.sort((a, b) => a.totalLB - b.totalLB);
-    let tried = 0;
-    let bestLB = ranked.length ? ranked[0].totalLB : null;
-    for (const cand of ranked) {
-      if (ABORTED) break;
-      if (best !== null && cand.totalLB >= best.length) continue;
-      tried++;
-      const m2 = phase2Solve(cand.corner, cand.edge, cand.sp, 22 - cand.g.depth, P2_NODE_CAP);
-      if (m2 !== null) {
-        const moves = cand.g.path.concat(m2);
-        if (best === null || moves.length < best.length) best = moves;
-        if (best.length <= 16) break;
-      }
-    }
-    levels.push({ d1, g1found: g1s.length, ranked: ranked.length, tried, bestLB, collectNodes: nAfterCollect - nBefore, phase2Nodes: NODE_COUNT - nAfterCollect, bestSoFar: best ? best.length : null });
-    if (best !== null && best.length <= 16) break;
+  // invFace[f']: the original face a move of face f' on the rotated cube
+  // corresponds to (a rotation preserves the sense of a turn, so the power
+  // is unchanged). relabel[f]: the face the colour of face f takes under
+  // the rotation (the centre that was f is now the centre of relabel[f]).
+  const invFace = new Array(6);
+  const relabel = new Array(6);
+  for (let f = 0; f < 6; f++) {
+    const rn = R(NORMALS[f]);
+    const f2 = NORMALS.findIndex((n) => n[0] === rn[0] && n[1] === rn[1] && n[2] === rn[2]);
+    invFace[f2] = f;
+    relabel[f] = f2;
   }
-  return { lb1, levels, nodes: NODE_COUNT, aborted: ABORTED, best: best ? best.length : null, moves: best };
+  return { faceletPerm, invFace, relabel };
+}
+const ALL_ROTATIONS = [];
+for (const perm of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+  for (const signs of [[1, 1, 1], [1, 1, -1], [1, -1, 1], [1, -1, -1], [-1, 1, 1], [-1, 1, -1], [-1, -1, 1], [-1, -1, -1]]) {
+    if (permParity(perm) * signs[0] * signs[1] * signs[2] !== 1) continue;
+    ALL_ROTATIONS.push({ perm, signs });
+  }
+}
+ALL_ROTATIONS.sort((a, b) => {
+  const ka = [0, 1, 2].map((i) => [0, 1, 2].map((j) => (a.perm[i] === j ? a.signs[i] : 0)).join(',')).join(';');
+  const kb = [0, 1, 2].map((i) => [0, 1, 2].map((j) => (b.perm[i] === j ? b.signs[i] : 0)).join(',')).join(';');
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+});
+const ORIENTATIONS = [makeRotation([0, 1, 2], [1, 1, 1])];
+for (let t = 1; t < 6; t++) {
+  const r = ALL_ROTATIONS.find((rot) => rotationFn(rot.perm, rot.signs)(NORMALS[t]).join(',') === '0,1,0');
+  ORIENTATIONS.push(makeRotation(r.perm, r.signs));
+}
+export function rotateFacelets(s, rot) {
+  // A sticker moves to faceletPerm[i] and its colour is relabelled: the
+  // centre it belongs to has moved to a new face, so the sticker's letter
+  // becomes that face's letter. (Without the relabelling the centres would
+  // land on the wrong faces and the string would name no cube.)
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[rot.faceletPerm[i]] = FACES[rot.relabel[FACES.indexOf(s[i])]];
+  return out.join('');
+}
+export function mapMoveBack(m, rot) {
+  return rot.invFace[(m / 3) | 0] * 3 + (m % 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -564,9 +558,6 @@ export function probeSolve(st, budget) {
 let NODE_COUNT = 0;
 let NODE_LIMIT = 0;
 let ABORTED = false;
-// Per phase-2 call node cap: hitting it abandons that call only, it does
-// not abort the whole solve.
-let PHASE2_LIMIT = Infinity;
 
 function node() {
   if (++NODE_COUNT > NODE_LIMIT) {
@@ -581,7 +572,6 @@ function node() {
 function dfs2(corner, edge, sp, depth, maxDepth, lastFace, path) {
   if (ABORTED) return -1;
   if (!node()) return -1;
-  if (NODE_COUNT > PHASE2_LIMIT) return -1;
   if (corner === 0 && edge === 0 && sp === 0) return depth;
   if (depth === maxDepth) return -1;
   if (Math.max(pCS[sp * 40320 + corner], pES[sp * 40320 + edge]) > maxDepth - depth) return -1;
@@ -598,60 +588,20 @@ function dfs2(corner, edge, sp, depth, maxDepth, lastFace, path) {
   return -1;
 }
 
-// Phase-1 depth-first search: collects up to `cap` states in the G1 subgroup
-// (twist = flip = slice = 0) reachable within maxDepth. `path` is filled
-// with the moves taken; each recorded state keeps its depth and path copy.
-function dfs1(twist, flip, slice, depth, maxDepth, lastFace, path, out, cap) {
-  if (ABORTED || out.length >= cap) return;
-  if (!node()) return;
-  if (twist === 0 && flip === 0 && slice === 0 && depth > 0) {
-    out.push({ depth, path: Array.from(path.slice(0, depth)) });
-    if (out.length >= cap) return;
-  }
-  if (depth === maxDepth) return;
-  if (Math.max(pTS[slice * 2187 + twist], pFS[slice * 2048 + flip]) > maxDepth - depth) return;
-  for (let m = 0; m < 18; m++) {
-    const f = (m / 3) | 0;
-    if (f === lastFace) continue;
-    // Opposite faces commute: allow each unordered pair in one order only.
-    if (lastFace >= 0 && ((f + 3) % 6) === lastFace && f < lastFace) continue;
-    path[depth] = m;
-    dfs1(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth + 1, maxDepth, f, path, out, cap);
-    if (ABORTED || out.length >= cap) return;
-  }
-}
+// Node budget per cube across all orientations (10M per orientation).
+const NODE_BUDGET = 60000000;
 
-// Shortest phase-2 solution for one G1 state, at most maxP2 moves.
-// Each depth attempt gets its own node cap, so a costly failed attempt
-// at one depth cannot starve the attempts at greater depths.
-function phase2Solve(corner, edge, sp, maxP2, maxNodes) {
-  const lb2 = Math.max(pCS[sp * 40320 + corner], pES[sp * 40320 + edge]);
-  const savedLimit = PHASE2_LIMIT;
-  let out = null;
-  for (let p2 = lb2; p2 <= maxP2 && !ABORTED; p2++) {
-    PHASE2_LIMIT = NODE_COUNT + (maxNodes ?? 1000000000);
-    const path2 = new Int8Array(24);
-    const r = dfs2(corner, edge, sp, 0, p2, -1, path2);
-    if (r >= 0) {
-      out = Array.from(path2.slice(0, r));
-      break;
-    }
-    if (NODE_COUNT >= PHASE2_LIMIT) {
-      // This depth's attempt ran out of nodes; still try the next depth,
-      // which may hold a solution the search reaches sooner.
-      continue;
-    }
-  }
-  PHASE2_LIMIT = savedLimit;
-  return out;
-}
+// One orientation: the two-phase search. Phase 1 runs by iterative
+// deepening (d1 from its lower bound upward); every time a phase-1 path
+// lands in G1, phase 2 is tried at once with the depth that is left, and
+// the search keeps going for shorter totals until the node budget is
+// spent. A phase-1 path whose last move is itself a phase-2 move is
+// skipped: the state one step earlier was already in G1 and phase 2 was
+// tried there with one more move to spare.
+const IN_P2 = new Uint8Array(18);
+for (const m of P2MOVES) IN_P2[m] = 1;
 
-// Node budget per cube (revision 1: one orientation).
-const NODE_BUDGET = 8000000;
-// Nodes a single phase-2 depth attempt may spend.
-const P2_NODE_CAP = 50000;
-
-export function solveCube(st, budget) {
+function solveOneOrientation(st, budget) {
   buildTables();
   if (stateSolved(st)) return [];
   const twist0 = twistEncode(st.co);
@@ -659,69 +609,77 @@ export function solveCube(st, budget) {
   const slice0 = sliceEncode(st.ep);
   const lb1 = Math.max(pTS[slice0 * 2187 + twist0], pFS[slice0 * 2048 + flip0]);
   NODE_COUNT = 0;
-  NODE_LIMIT = budget ?? NODE_BUDGET;
+  NODE_LIMIT = budget;
   ABORTED = false;
-  PHASE2_LIMIT = Infinity;
   let best = null;
-  // The initial state itself may already be in G1.
-  if (twist0 === 0 && flip0 === 0 && slice0 === 0) {
-    const m2 = phase2Solve(cornerEncode(st.cp), edgeEncode(st.ep), slicePermEncode(st.ep), 22, P2_NODE_CAP);
-    if (m2 !== null) best = m2;
-  }
-  for (let d1 = lb1; d1 <= lb1 + 4 && !ABORTED; d1++) {
-    const g1s = [];
-    const path1 = new Int8Array(24);
-    dfs1(twist0, flip0, slice0, 0, d1, -1, path1, g1s, 100);
-    // Rank the collected states by their total lower bound (phase-1 depth
-    // plus phase-2 lower bound) and try the most promising first.
-    const seen = new Set();
-    const ranked = [];
-    for (const g of g1s) {
-      let cur = st;
-      for (let i = 0; i < g.depth; i++) cur = applyMoveState(cur, g.path[i]);
-      const corner = cornerEncode(cur.cp);
-      const edge = edgeEncode(cur.ep);
-      const sp = slicePermEncode(cur.ep);
-      const key = (corner * 40320 + edge) * 24 + sp;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const lb2 = Math.max(pCS[sp * 40320 + corner], pES[sp * 40320 + edge]);
-      if (lb2 > 22 - g.depth) continue;
-      ranked.push({ g, corner, edge, sp, lb2, totalLB: g.depth + lb2 });
-    }
-    ranked.sort((a, b) => a.totalLB - b.totalLB);
-    for (const cand of ranked) {
-      if (ABORTED) break;
-      if (best !== null && cand.totalLB >= best.length) continue;
-      const m2 = phase2Solve(cand.corner, cand.edge, cand.sp, 22 - cand.g.depth, P2_NODE_CAP);
-      if (m2 !== null) {
-        const moves = cand.g.path.concat(m2);
-        if (best === null || moves.length < best.length) best = moves;
-        if (best.length <= 16) break;
+  let bestLen = 23;
+  const path = new Int8Array(24);
+
+  const tryPhase2 = (d1) => {
+    let cur = st;
+    for (let i = 0; i < d1; i++) cur = applyMoveState(cur, path[i]);
+    const corner = cornerEncode(cur.cp);
+    const edge = edgeEncode(cur.ep);
+    const sp = slicePermEncode(cur.ep);
+    const lb2 = Math.max(pCS[sp * 40320 + corner], pES[sp * 40320 + edge]);
+    const last = d1 === 0 ? -1 : (path[d1 - 1] / 3) | 0;
+    for (let d2 = lb2; d1 + d2 < bestLen && !ABORTED; d2++) {
+      const path2 = new Int8Array(24);
+      const r = dfs2(corner, edge, sp, 0, d2, last, path2);
+      if (r >= 0) {
+        best = Array.from(path.slice(0, d1)).concat(Array.from(path2.slice(0, r)));
+        bestLen = best.length;
+        return;
       }
     }
-    if (best !== null && best.length <= 16) break;
+  };
+
+  const dfs1exact = (twist, flip, slice, depth, d1, lastFace) => {
+    if (ABORTED) return;
+    if (!node()) return;
+    if (depth === d1) {
+      if (twist === 0 && flip === 0 && slice === 0 && (d1 === 0 || !IN_P2[path[d1 - 1]])) tryPhase2(d1);
+      return;
+    }
+    if (Math.max(pTS[slice * 2187 + twist], pFS[slice * 2048 + flip]) > d1 - depth) return;
+    for (let m = 0; m < 18; m++) {
+      const f = (m / 3) | 0;
+      if (f === lastFace) continue;
+      // Opposite faces commute: allow each unordered pair in one order only.
+      if (lastFace >= 0 && ((f + 3) % 6) === lastFace && f < lastFace) continue;
+      path[depth] = m;
+      dfs1exact(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth + 1, d1, f);
+      if (ABORTED) return;
+    }
+  };
+
+  if (twist0 === 0 && flip0 === 0 && slice0 === 0) tryPhase2(0);
+  for (let d1 = lb1; d1 < bestLen && !ABORTED; d1++) {
+    dfs1exact(twist0, flip0, slice0, 0, d1, -1);
+  }
+  return best;
+}
+
+export function solveCube(st, budget) {
+  buildTables();
+  if (stateSolved(st)) return [];
+  const total = budget ?? NODE_BUDGET;
+  const perOri = Math.max(1, Math.floor(total / ORIENTATIONS.length));
+  const s = cubeToFacelets(st);
+  let best = null;
+  for (let o = 0; o < ORIENTATIONS.length; o++) {
+    const rot = ORIENTATIONS[o];
+    const rst = cubeFromFacelets(rotateFacelets(s, rot));
+    const sol = solveOneOrientation(rst, perOri);
+    if (sol !== null) {
+      const mapped = sol.map((m) => mapMoveBack(m, rot));
+      if (best === null || mapped.length < best.length) best = mapped;
+      if (best.length <= 17) break;
+    }
   }
   if (best === null) {
-    // Fallback: first solution found, with a fresh generous budget.
-    NODE_COUNT = 0;
-    NODE_LIMIT = 4000000;
-    ABORTED = false;
-    PHASE2_LIMIT = Infinity;
-    for (let d1 = 8; d1 <= 13 && best === null && !ABORTED; d1++) {
-      const g1s = [];
-      const path1 = new Int8Array(24);
-      dfs1(twist0, flip0, slice0, 0, d1, -1, path1, g1s, 1);
-      for (const g of g1s) {
-        let cur = st;
-        for (let i = 0; i < g.depth; i++) cur = applyMoveState(cur, g.path[i]);
-        const m2 = phase2Solve(cornerEncode(cur.cp), edgeEncode(cur.ep), slicePermEncode(cur.ep), 22 - g.depth, 500000);
-        if (m2 !== null) {
-          best = g.path.concat(m2);
-          break;
-        }
-      }
-    }
+    // Last resort: the original orientation with a fresh generous budget.
+    best = solveOneOrientation(st, 4000000);
   }
   return best;
 }
