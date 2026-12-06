@@ -21,8 +21,8 @@ wins, because the two-phase search finds different lengths from
 different orientations of the same cube. The search is bounded by node
 counts, so two runs write byte-identical answers.
 
-Practice set (kit scorer): **692,600** — house baseline two-phase 1.0.0
-scores 585,405 on the same set. Whole run ≈ 28 s locally, inside the
+Practice set (kit scorer): **686,877** — house baseline two-phase 1.0.0
+scores 585,405 on the same set. Whole run ≈ 23 s locally, inside the
 60 s wall for the set of 10.
 
 Run locally on the practice set:

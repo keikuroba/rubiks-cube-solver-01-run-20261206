@@ -588,8 +588,8 @@ function dfs2(corner, edge, sp, depth, maxDepth, lastFace, path) {
   return -1;
 }
 
-// Node budget per cube across all orientations (10M per orientation).
-const NODE_BUDGET = 60000000;
+// Node budget per cube across all orientations (8M per orientation).
+const NODE_BUDGET = 48000000;
 
 // One orientation: the two-phase search. Phase 1 runs by iterative
 // deepening (d1 from its lower bound upward); every time a phase-1 path
